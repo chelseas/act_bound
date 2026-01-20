@@ -13,7 +13,7 @@ function take_max(bounds::Hyperrectangle)
     """
     new_low = max.(low(bounds), 0.0)
     new_high = max.(high(bounds), 0.0)
-    return Hyperrectangle(low=new_low, high=new_high)
+    return Hyperrectangle(low=new_low, high=new_high) 
 end
 
 function tighten_bounds(net::NeuralVerification.Network, domain::Hyperrectangle)
@@ -22,13 +22,13 @@ function tighten_bounds(net::NeuralVerification.Network, domain::Hyperrectangle)
     """
     # b = init_bounds(net, domain)
     bounds = NeuralVerification.get_bounds(Ai2z(), net, domain; before_act = true)
+    # note, bounds[1] is the domain / input to layer 1
     infos = []
     # intra-layer tightening
     for (i, layer) in enumerate(net.layers) 
         println("Tightening bounds for layer $i")
         input_bounds = bounds[i]
         if i > 1
-            # bookmark: take max
             input_bounds = take_max(input_bounds) # turn pre-act into post act bounds
         end
         output_bounds = bounds[i+1]
@@ -41,6 +41,35 @@ function tighten_bounds(net::NeuralVerification.Network, domain::Hyperrectangle)
     stabs = [infos[i][3] for i in 1:length(net.layers)]
     ub_gap_fracs = [infos[i][4] for i in 1:length(net.layers)]
     lb_gap_fracs = [infos[i][5] for i in 1:length(net.layers)]
+    return (ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs)
+end
+
+function tighten_bounds_between(net::NeuralVerification.Network, domain::Hyperrectangle)
+    """ given a set of inputs (i-1) to a layer (i), tighten the bounds on each neuron in the next layer (i+1) by considering activation patterns of neurons in layer (i)
+    """
+    # b = init_bounds(net, domain)
+    bounds = NeuralVerification.get_bounds(Ai2z(), net, domain; before_act = true)
+    infos = []
+    # inter-layer tightening
+    for (i, layer_i) in enumerate(net.layers[1:end-1]) 
+        println("Tightening bounds for layer $(i+1) using layer $i \n ----------------------------------------------------------------")
+        input_bounds = bounds[i]
+        if i > 1
+            input_bounds = take_max(input_bounds) # turn pre-act into post act bounds
+        end
+        intermediate_bounds = bounds[i+1]
+        layer_ip1 = net.layers[i+1]
+        output_bounds = bounds[i+2]
+        info = inter_layer_tighten(layer_i, layer_ip1, input_bounds, intermediate_bounds, output_bounds, i)
+        push!(infos, info)
+    end
+    # 
+    n = length(net.layers)-1
+    ub_gaps = [infos[i][1] for i in 1:n]
+    lb_gaps = [infos[i][2] for i in 1:n]
+    stabs = [infos[i][3] for i in 1:n]
+    ub_gap_fracs = [infos[i][4] for i in 1:n]
+    lb_gap_fracs = [infos[i][5] for i in 1:n]
     return (ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs)
 end
 
@@ -70,6 +99,29 @@ function intra_layer_tighten(layer::NeuralVerification.Layer, input_bounds, outp
     for perm in perms
         println("considering permutation $perm")
         ub_gap_i, lb_gap_i, stab_i, ub_gf_i, lb_gf_i = solve_intra_layer_2(layer, input_bounds, output_bounds, i, perm)
+        push!(ub_gaps, ub_gap_i)
+        push!(lb_gaps, lb_gap_i)
+        stab += stab_i
+        push!(ub_gap_fracs, ub_gf_i)
+        push!(lb_gap_fracs, lb_gf_i)
+    end
+    return (ub_gaps, lb_gaps, stab, ub_gap_fracs, lb_gap_fracs)
+end
+
+function inter_layer_tighten(layer_i::NeuralVerification.Layer, layer_ip1::NeuralVerification.Layer, input_bounds, intermediate_bounds, output_bounds, i)
+    """ tighten bounds on layer `i+1` considering activation patterns of neurons in layer `i`
+    """
+    n_nodes_i, n_nodes_im1 = size(layer_i.weights)
+    n_nodes_ip1 = size(layer_ip1.weights,1)
+    unstable_i = unstable_neurons(intermediate_bounds) 
+    # only A has to be unstable to affect B
+    perms = [(z_i, z_ip1) for z_i in 1:n_nodes_i, z_ip1 in 1:n_nodes_ip1 if unstable_i[z_i]]
+    # perms = [p for p in permutations(1:n_nodes_i, 2) if unstable_in[p[1]]] # filter perms 
+    println("perms: $perms")
+    ub_gaps, lb_gaps, stab, ub_gap_fracs, lb_gap_fracs = [], [], 0, [], []
+    for perm in perms
+        println("considering permutation $perm")
+        ub_gap_i, lb_gap_i, stab_i, ub_gf_i, lb_gf_i = solve_inter_layer_2(layer_i, layer_ip1, input_bounds, intermediate_bounds, output_bounds, i, perm)
         push!(ub_gaps, ub_gap_i)
         push!(lb_gaps, lb_gap_i)
         stab += stab_i
@@ -132,8 +184,6 @@ function solve_intra_layer_2(layer::NeuralVerification.Layer, input_bounds, outp
         return LB, UB
     end
     ###################################################
-    # now solve for UB and LB of B when A is off 
-    ###################################################
     # first UB and LB of B when A is off 
     LB_of_B_when_A_off, UB_of_B_when_A_off = run_opt(false)
     ##################################################
@@ -174,43 +224,171 @@ function solve_intra_layer_2(layer::NeuralVerification.Layer, input_bounds, outp
     return ub_gap, lb_gap, stab, ub_gap_frac, lb_gap_frac
 end
 
-x_lead = [90,110]
-v_lead = [32, 32.2]
-gamma_lead = [0,0]
-x_ego = [10,11]
-v_ego = [30, 30.2]
-gamma_ego = [0, 0]
-var_list = [x_lead, v_lead, gamma_lead, x_ego, v_ego, gamma_ego]
-domain = Hyperrectangle(
-    low=[v_range[1] for v_range in var_list], 
-    high=[v_range[2] for v_range in var_list]
-    )
-nnet_name = "acc_controller.nnet"
+function solve_inter_layer_2(layer_i::NeuralVerification.Layer, layer_ip1::NeuralVerification.Layer, input_bounds, intermediate_bounds, output_bounds, i, combo)
+    # BOOKMARK: method under construction. TODO: test
+    """ solve for bounds on layer `i+1` considering activation patterns of 1 neurons in `combo` from layer `i`
+    """
+    # Consider 2 nodes: node A and node B 
+    # nodeA is combo[1] from layer i, nodeB is combo[2] from layer i+1
+    # consider how A affects B 
+    W_i = layer_i.weights
+    bias_i = layer_i.bias
+    W_ip1 = layer_ip1.weights
+    bias_ip1 = layer_ip1.bias
+    n_nodes_i, n_nodes_im1 = size(W_i)
+    n_nodes_ip1 = size(W_ip1, 1)
+    @assert(n_nodes_i == size(W_ip1, 2))
+    # first bounds in array are actually domain (bounds_0)
+    Aind = combo[1]
+    Bind = combo[2]
+    # A -> B (how A affects B)
+    function run_opt(on::Bool)
+        m = Model(Gurobi.Optimizer)
+        set_silent(m)
+        # create variables for the nodes at layer i-1
+        xvars = @variable(m, x[1:n_nodes_im1])
+        add_var_bounds(m, xvars, input_bounds)
+        # create variables for the nodes at layer i (post-activation)
+        zvars = @variable(m, z[1:n_nodes_i])
+        # link xvars to zvars via layer i
+        ẑvars = []
+        for j in 1:n_nodes_i
+            push!(ẑvars, dot(W_i[j, :], xvars) + bias_i[j])
+        end
+        # link z and ẑ via relu
+        for j in [1:Aind-1..., Aind+1:n_nodes_i...]
+            δ = @variable(m, binary=true)
+            @constraint(m, zvars[j] <= ẑvars[j] - low(intermediate_bounds)[j]*(1 - δ))
+            @constraint(m, zvars[j] <= high(intermediate_bounds)[j]*δ)
+            @constraint(m, zvars[j] >= 0)
+            @constraint(m, zvars[j] >= ẑvars[j])
+        end
+        # now handle neuron A with fixed activation 
+        if on
+            println("ẑvars[Aind] >= 0: ", ẑvars[Aind])
+            @constraint(m, ẑvars[Aind] >= 0)
+            @constraint(m, zvars[Aind] == ẑvars[Aind])
+            @constraint(m, high(intermediate_bounds)[Aind] >= ẑvars[Aind] >= low(intermediate_bounds)[Aind])
+        else
+            @constraint(m, ẑvars[Aind] <= 0)
+            @constraint(m, zvars[Aind] == 0)
+            @constraint(m, high(intermediate_bounds)[Aind] >= ẑvars[Aind] >= low(intermediate_bounds)[Aind])
+        end
+        nodeBexpr = dot(W_ip1[Bind, :], zvars) + bias_ip1[Bind]
+        @objective(m, Max, nodeBexpr)
+        optimize!(m)
+        UB = objective_value(m)
+        @objective(m, Min, nodeBexpr)
+        optimize!(m)
+        LB = objective_value(m)
+        return LB, UB
+    end
+    ###################################################
+    # first UB and LB of B when A is off 
+    LB_of_B_when_A_off, UB_of_B_when_A_off = run_opt(false)
+    ##################################################
+    # now solve for UB and LB of B when A is on  
+    ###################################################
+    LB_of_B_when_A_on, UB_of_B_when_A_on = run_opt(true)
+    ####################################################
+    # println("Orginal bounds for neuron A: [", low(output_bounds)[Aind], ",", high(output_bounds)[Aind])
+    println("Orginal bounds for neuron B: [", low(output_bounds)[Bind], ",", high(output_bounds)[Bind])
+    println("Bounds for neuron B when A is off: [$LB_of_B_when_A_off, $UB_of_B_when_A_off]")
+    println("Bounds for neuron B when A is on: [$LB_of_B_when_A_on, $UB_of_B_when_A_on]")
+    blow = low(output_bounds)[Bind]
+    bhi = high(output_bounds)[Bind]
+    bint = get_interval_bounds(W_ip1[Bind, :], bias_ip1[Bind], take_max(intermediate_bounds))
+    bmin = min(blow, bint.lo)
+    bmax = max(bhi, bint.hi)
+    println("B bounds from int arithmetic are [$bmin, $bmax]")
+    @assert(bmin <= LB_of_B_when_A_off || bmin ≈ LB_of_B_when_A_off)
+    @assert(bmin <= LB_of_B_when_A_on || bmin ≈ LB_of_B_when_A_on)
+    @assert(bmax >= UB_of_B_when_A_off || bmax ≈ UB_of_B_when_A_off)
+    @assert(bmax >= UB_of_B_when_A_on || bmax ≈ UB_of_B_when_A_on)
+    # calculate how much bound is tightened by 
+    # we want to greatest LB and the smallest UB to calculate the gaps: (u - t^*_{UB}) and (t^*_{LB} - l)
+    ub_gap = bhi - min(UB_of_B_when_A_off, UB_of_B_when_A_on)
+    ub_gap = max(ub_gap, 0.0) # incase bounds we started with were tighter than naive LP solution
+    ub_gap_frac = ub_gap / (bhi - blow)
+    lb_gap = max(LB_of_B_when_A_off, LB_of_B_when_A_on) - blow
+    lb_gap = max(lb_gap, 0.0)
+    lb_gap_frac = lb_gap / (bhi - blow)
+    # @assert(ub_gap >= 0)
+    # @assert(lb_gap >= 0)
+    println("UB gap: $ub_gap")
+    println("LB gap: $lb_gap")
+    # tally how many relus are stabilized ("stabilizing constraint" is added)
+    stab = Int(LB_of_B_when_A_off*UB_of_B_when_A_off >= 0 && blow*bhi < 0 ) + Int(LB_of_B_when_A_on*UB_of_B_when_A_on >= 0 && blow*bhi < 0) # check if have same sign
+    println("Number of stabilizing constraints by considering neuron A: $stab")
 
-# domain = Hyperrectangle(low=[-4.0, 2.0], high=[6.1, 7.1])
-# nnet_name = "avoid_robot_network_clamped.nnet"
-# nnet_name = "nn-nav-set.nnet"
-# domain = Hyperrectangle(low=[-3.5, -3.5, -1., -2.], high=[3.5, 3.5, 3., 1.])
-net = read_nnet(nnet_name)
-(ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs) = tighten_bounds(net, domain)
+    return ub_gap, lb_gap, stab, ub_gap_frac, lb_gap_frac
+end
 
-# plot stuff 
-pl1 = histogram(ub_gaps[1], bins=20, title="UB Gaps Layer 1", xlabel="UB Gap", ylabel="Count")
-pl2 = histogram(ub_gaps[2], bins=20, title="UB Gaps Layer 2", xlabel="UB Gap", ylabel="Count")
-pl3 = histogram(lb_gaps[1], bins=20, title="LB Gaps Layer 1", xlabel="LB Gap", ylabel="Count")
-pl4 = histogram(lb_gaps[2], bins=20, title="LB Gaps Layer 2", xlabel="LB Gap", ylabel="Count")
-pl5 = plot(pl1, pl3, pl2, pl4, layout=(2,2));
-savefig(pl5, nnet_name*"bound_gaps_histograms.png")
+function acc_init()
+    x_lead = [90,110]
+    v_lead = [32, 32.2]
+    gamma_lead = [0,0]
+    x_ego = [10,11]
+    v_ego = [30, 30.2]
+    gamma_ego = [0, 0]
+    var_list = [x_lead, v_lead, gamma_lead, x_ego, v_ego, gamma_ego]
+    domain = Hyperrectangle(
+        low=[v_range[1] for v_range in var_list], 
+        high=[v_range[2] for v_range in var_list]
+        )
+    nnet_name = "acc_controller.nnet"
+    return domain, nnet_name
+end
 
-println("Total number of stabilizing constraints added: ", stabs)
+function avoid_robot_init()
+    domain = Hyperrectangle(low=[-4.0, 2.0], high=[6.1, 7.1])
+    nnet_name = "avoid_robot_network_clamped.nnet"
+    return domain, nnet_name
+end
 
-pl1 = histogram(ub_gap_fracs[1], bins=20, title="UB Gap Fracs Layer 1", xlabel="UB Gap Fraction", ylabel="Count")
-pl2 = histogram(ub_gap_fracs[2], bins=20, title="UB Gap Fracs Layer 2", xlabel="UB Gap Frac", ylabel="Count")
-pl3 = histogram(lb_gap_fracs[1], bins=20, title="LB Gap Fracs Layer 1", xlabel="LB Gap Fraction", ylabel="Count")
-pl4 = histogram(lb_gap_fracs[2], bins=20, title="LB Gap Fracs Layer 2", xlabel="LB Gap Frac", ylabel="Count")
-pl5 = plot(pl1, pl3, pl2, pl4, layout=(2,2));
-display(pl5)
-savefig(pl5, nnet_name*"bound_gap_fracs_histograms.png")
+function nav_init()
+    domain = Hyperrectangle(low=[-3.5, -3.5, -1., -2.], high=[3.5, 3.5, 3., 1.])
+    nnet_name = "nn-nav-set.nnet"
+    return domain, nnet_name
+end
+
+function run_intra_layer_tightening(example::String)
+    if example == "acc"
+        domain, nnet_name = acc_init()
+    elseif example == "avoid_robot"
+        domain, nnet_name = avoid_robot_init()
+    elseif example == "nav"
+        domain, nnet_name = nav_init()
+    else
+        error("Unknown example: $example")
+    end
+    net = read_nnet(nnet_name)
+    # this calculates how much tighter bounds could be made by considering intra-layer constraints but does not actually tighten them
+    # (ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs) = tighten_bounds(net, domain)
+
+    # this does the same thing but now considering inter-layer constraints ONLY
+    (ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs) = tighten_bounds_between(net, domain)
+
+    # plot stuff 
+    pl1 = histogram(ub_gaps[1], bins=20, title="UB Gaps Layer 1", xlabel="UB Gap", ylabel="Count")
+    pl2 = histogram(ub_gaps[2], bins=20, title="UB Gaps Layer 2", xlabel="UB Gap", ylabel="Count")
+    pl3 = histogram(lb_gaps[1], bins=20, title="LB Gaps Layer 1", xlabel="LB Gap", ylabel="Count")
+    pl4 = histogram(lb_gaps[2], bins=20, title="LB Gaps Layer 2", xlabel="LB Gap", ylabel="Count")
+    pl5 = plot(pl1, pl3, pl2, pl4, layout=(2,2));
+    savefig(pl5, nnet_name*"bound_gaps_histograms.png")
+
+    println("Total number of stabilizing constraints added: ", stabs)
+
+    pl1 = histogram(ub_gap_fracs[1], bins=20, title="UB Gap Fracs Layer 1", xlabel="UB Gap Fraction", ylabel="Count")
+    pl2 = histogram(ub_gap_fracs[2], bins=20, title="UB Gap Fracs Layer 2", xlabel="UB Gap Frac", ylabel="Count")
+    pl3 = histogram(lb_gap_fracs[1], bins=20, title="LB Gap Fracs Layer 1", xlabel="LB Gap Fraction", ylabel="Count")
+    pl4 = histogram(lb_gap_fracs[2], bins=20, title="LB Gap Fracs Layer 2", xlabel="LB Gap Frac", ylabel="Count")
+    pl5 = plot(pl1, pl3, pl2, pl4, layout=(2,2));
+    display(pl5)
+    savefig(pl5, nnet_name*"bound_gap_fracs_histograms.png")
+end
+
+
 
 
 
