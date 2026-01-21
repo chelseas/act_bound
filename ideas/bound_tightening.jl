@@ -58,8 +58,69 @@ function intb_2_hb(int_bounds::Array{Array{Interval,1},1})
     end
     return hbounds
 end
+function hb_2_intb(hbounds::Array{<:Hyperrectangle,1})
+    """ convert hyperrectangle bounds to interval bounds
+    """
+    int_bounds = []
+    for layer_bounds in hbounds
+        layer_int_bounds = [interval(low(layer_bounds)[i], high(layer_bounds)[i]) for i in 1:length(low(layer_bounds))]
+        push!(int_bounds, layer_int_bounds)
+    end
+    return int_bounds
+end
 
+function compute_mip_bounds_2layer(net::NeuralVerification.Network, domain::Hyperrectangle)
+    """ compute MIP bounds for a network given hyperrectangle input domain. specifically, consider two layers at a time.
+    """
+    bounds = []
+    input_bounds = domain
+   for (i,layer) in enumerate(net.layers[1:end-1])
+       lows = []
+       highs = []
+       W_i = layer.weights
+        b_i = layer.bias
+        n_nodes_i, n_nodes_im1 = size(W_i)
+        # first compute bounds for layer i
+        bounds_i = intb_2_hb(compute_interval_bounds(layer, hb_2_intb([input_bounds])))
+        if i == 1
+            push!(bounds_i, bounds)
+        end
+        W_ip1 = net.layers[i+1].weights
+        b_ip1 = net.layers[i+1].bias
+        n_nodes_ip1 = size(W_ip1, 1)
+        m = Model(Gurobi.Optimizer)
+        set_silent(m)
+        xvars = @variable(m, x[1:n_nodes_im1])
+        add_var_bounds(m, xvars, input_bounds)
+        zvars = @variable(m, z[1:n_nodes_i])
+        ẑvars = []
+        for j in 1:n_nodes_i
+            push!(ẑvars, dot(W_i[j, :], xvars) + b_i[j])
+            # link z and ẑ via relu
+            δ = @variable(m, binary=true)
+            @constraint(m, zvars[j] <= ẑvars[j] - low(bounds_i)[j]*(1 - δ))
+            @constraint(m, zvars[j] <= high(bounds_i)[j]*δ)
+            @constraint(m, zvars[j] >= 0)
+            @constraint(m, zvars[j] >= ẑvars[j])
+        end
+        for k in 1:n_nodes_ip1
+            obj = dot(W_ip1[k, :], zvars) + b_ip1[k]
+            @objective(m, Max, obj)
+            optimize!(m)
+            ub = objective_value(m)
+            @objective(m, Min, obj)
+            optimize!(m)
+            lb = objective_value(m)
+            push!(lows, lb)
+            push!(highs, ub)
+        end
+        bounds_ip1 = Hyperrectangle(low=lows, high=highs)
+        push!(bounds, bounds_ip1)
+    end
+    return bounds
+end
 
+# bookmark: only use bounds provided, not interval too
 function tighten_bounds(net::NeuralVerification.Network, domain::Hyperrectangle, bounds)
     """ given a set of inputs to a layer, tighten the bounds on each neuron in the layer
     by considering activation patterns of other neurons in the layer
@@ -411,22 +472,29 @@ function run_intra_layer_tightening(example::String)
     elseif bounds_type == "ai2z"
         bounds = NeuralVerification.get_bounds(Ai2z(), net, domain; before_act = true)
     elseif bounds_type == "mip"
-        # bookmark: implement mip bounds computation
-        error("MIP bounds computation not yet implemented")
+        bounds = compute_mip_bounds_2layer(net, domain)
     end
     # this calculates how much tighter bounds could be made by considering intra-layer constraints but does not actually tighten them
-    # (ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs) = tighten_bounds(net, domain)
+    (ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs) = tighten_bounds(net, domain, bounds)
+    plot_stuff(ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs, example, bounds_type, "intra")
 
     # this does the same thing but now considering inter-layer constraints ONLY
-    (ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs) = tighten_bounds_between(net, domain)
+    (ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs) = tighten_bounds_between(net, domain, bounds)
+    plot_stuff(ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs, example, bounds_type, "inter")
+    
+end
 
+function plot_stuff(ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs, nnet_name, bound_type, inter_or_intra)
+    """ plot stuff from tightening results
+    """
+    figpre = ""*nnet_name*"_"*bound_type*"_"*inter_or_intra*"_"
     # plot stuff 
     pl1 = histogram(ub_gaps[1], bins=20, title="UB Gaps Layer 1", xlabel="UB Gap", ylabel="Count")
     pl2 = histogram(ub_gaps[2], bins=20, title="UB Gaps Layer 2", xlabel="UB Gap", ylabel="Count")
     pl3 = histogram(lb_gaps[1], bins=20, title="LB Gaps Layer 1", xlabel="LB Gap", ylabel="Count")
     pl4 = histogram(lb_gaps[2], bins=20, title="LB Gaps Layer 2", xlabel="LB Gap", ylabel="Count")
     pl5 = plot(pl1, pl3, pl2, pl4, layout=(2,2));
-    savefig(pl5, nnet_name*"bound_gaps_histograms.png")
+    savefig(pl5, figpre*"bound_gaps_histograms.png")
 
     println("Total number of stabilizing constraints added: ", stabs)
 
@@ -436,10 +504,8 @@ function run_intra_layer_tightening(example::String)
     pl4 = histogram(lb_gap_fracs[2], bins=20, title="LB Gap Fracs Layer 2", xlabel="LB Gap Frac", ylabel="Count")
     pl5 = plot(pl1, pl3, pl2, pl4, layout=(2,2));
     display(pl5)
-    savefig(pl5, nnet_name*"bound_gap_fracs_histograms.png")
+    savefig(pl5, figpre*"bound_gap_fracs_histograms.png")
 end
-
-
 
 
 
