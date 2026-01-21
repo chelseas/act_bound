@@ -16,12 +16,56 @@ function take_max(bounds::Hyperrectangle)
     return Hyperrectangle(low=new_low, high=new_high) 
 end
 
-function tighten_bounds(net::NeuralVerification.Network, domain::Hyperrectangle)
+function compute_interval_bounds(layer::NeuralVerification.Layer, inputs::Array{Interval,1})
+    """ compute interval bounds for a layer given interval inputs
+    """
+    n_nodes, n_inputs = size(layer.weights)
+    @assert(n_inputs == length(inputs))
+    outputs = Array{Interval,1}(undef, n_nodes)
+    for i in 1:n_nodes
+        W_row = layer.weights[i, :]
+        b_i = layer.bias[i]
+        outputs[i] = sum(W_row .* inputs) + b_i
+    end
+    return outputs
+end
+function compute_interval_bounds(net::NeuralVerification.Network, input_intervals::Array{Interval,1})
+    """ compute interval bounds for a network given interval inputs
+    """
+    current_intervals = input_intervals
+    all_bounds = []
+    push!(all_bounds, current_intervals)
+    for layer in net.layers
+        current_intervals = compute_interval_bounds(layer, current_intervals)
+        push!(all_bounds, current_intervals)
+    end
+    return all_bounds
+end
+function compute_interval_bounds(net::NeuralVerification.Network, domain::Hyperrectangle)
+    """ compute interval bounds for a network given hyperrectangle input domain
+    """
+    input_intervals = [interval(low(domain)[i], high(domain)[i]) for i in 1:length(low(domain))]
+    return intb_2_hb(compute_interval_bounds(net, input_intervals))
+end
+function intb_2_hb(int_bounds::Array{Array{Interval,1},1})
+    """ convert interval bounds to hyperrectangle bounds
+    """
+    hbounds = []
+    for layer_bounds in int_bounds
+        lows = [inf(b) for b in layer_bounds]
+        highs = [sup(b) for b in layer_bounds]
+        push!(hbounds, Hyperrectangle(low=lows, high=highs))
+    end
+    return hbounds
+end
+
+
+function tighten_bounds(net::NeuralVerification.Network, domain::Hyperrectangle, bounds)
     """ given a set of inputs to a layer, tighten the bounds on each neuron in the layer
     by considering activation patterns of other neurons in the layer
     """
     # b = init_bounds(net, domain)
-    bounds = NeuralVerification.get_bounds(Ai2z(), net, domain; before_act = true)
+   
     # note, bounds[1] is the domain / input to layer 1
     infos = []
     # intra-layer tightening
@@ -44,11 +88,10 @@ function tighten_bounds(net::NeuralVerification.Network, domain::Hyperrectangle)
     return (ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs)
 end
 
-function tighten_bounds_between(net::NeuralVerification.Network, domain::Hyperrectangle)
+function tighten_bounds_between(net::NeuralVerification.Network, domain::Hyperrectangle, bounds)
     """ given a set of inputs (i-1) to a layer (i), tighten the bounds on each neuron in the next layer (i+1) by considering activation patterns of neurons in layer (i)
     """
     # b = init_bounds(net, domain)
-    bounds = NeuralVerification.get_bounds(Ai2z(), net, domain; before_act = true)
     infos = []
     # inter-layer tightening
     for (i, layer_i) in enumerate(net.layers[1:end-1]) 
@@ -225,7 +268,6 @@ function solve_intra_layer_2(layer::NeuralVerification.Layer, input_bounds, outp
 end
 
 function solve_inter_layer_2(layer_i::NeuralVerification.Layer, layer_ip1::NeuralVerification.Layer, input_bounds, intermediate_bounds, output_bounds, i, combo)
-    # BOOKMARK: method under construction. TODO: test
     """ solve for bounds on layer `i+1` considering activation patterns of 1 neurons in `combo` from layer `i`
     """
     # Consider 2 nodes: node A and node B 
@@ -363,6 +405,15 @@ function run_intra_layer_tightening(example::String)
         error("Unknown example: $example")
     end
     net = read_nnet(nnet_name)
+
+    if bounds_type == "interval"
+        bounds = compute_interval_bounds(net, domain)
+    elseif bounds_type == "ai2z"
+        bounds = NeuralVerification.get_bounds(Ai2z(), net, domain; before_act = true)
+    elseif bounds_type == "mip"
+        # bookmark: implement mip bounds computation
+        error("MIP bounds computation not yet implemented")
+    end
     # this calculates how much tighter bounds could be made by considering intra-layer constraints but does not actually tighten them
     # (ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs) = tighten_bounds(net, domain)
 
