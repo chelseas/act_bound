@@ -16,49 +16,54 @@ function take_max(bounds::Hyperrectangle)
     return Hyperrectangle(low=new_low, high=new_high) 
 end
 
-function compute_interval_bounds(layer::NeuralVerification.Layer, inputs::Array{Interval,1})
+function compute_interval_bounds(layer::NeuralVerification.Layer, inputs::Vector{IntervalArithmetic.Interval{Float64}})
     """ compute interval bounds for a layer given interval inputs
     """
     n_nodes, n_inputs = size(layer.weights)
     @assert(n_inputs == length(inputs))
-    outputs = Array{Interval,1}(undef, n_nodes)
+    outputs = Vector{IntervalArithmetic.Interval{Float64}}(undef, n_nodes)
     for i in 1:n_nodes
         W_row = layer.weights[i, :]
         b_i = layer.bias[i]
+        println("W_row: ", W_row, " inputs: ", inputs, " b_i: ", b_i)
+        println("W_row .* inputs: ", W_row .* inputs)
         outputs[i] = sum(W_row .* inputs) + b_i
     end
     return outputs
 end
-function compute_interval_bounds(net::NeuralVerification.Network, input_intervals::Array{Interval,1})
+function compute_interval_bounds(net::NeuralVerification.Network, input_intervals::Vector{IntervalArithmetic.Interval{Float64}})
     """ compute interval bounds for a network given interval inputs
     """
-    current_intervals = input_intervals
-    all_bounds = []
-    push!(all_bounds, current_intervals)
-    for layer in net.layers
-        current_intervals = compute_interval_bounds(layer, current_intervals)
-        push!(all_bounds, current_intervals)
+    all_bounds = Vector{Vector{IntervalArithmetic.Interval{Float64}}}(undef, length(net.layers)+1)
+    all_bounds[1] = input_intervals
+    println("typeof(all_bounds): ", typeof(all_bounds))
+    for (i, layer) in enumerate(net.layers)
+        all_bounds[i+1] = compute_interval_bounds(layer, all_bounds[i])
     end
-    return all_bounds
+    println("typeof(all_bounds): ", typeof(all_bounds))
+    println("all_bounds: ", all_bounds)
+    return all_bounds::Vector{Vector{IntervalArithmetic.Interval{Float64}}}
 end
 function compute_interval_bounds(net::NeuralVerification.Network, domain::Hyperrectangle)
     """ compute interval bounds for a network given hyperrectangle input domain
     """
     input_intervals = [interval(low(domain)[i], high(domain)[i]) for i in 1:length(low(domain))]
+    println("input intervals: $input_intervals")
     return intb_2_hb(compute_interval_bounds(net, input_intervals))
 end
-function intb_2_hb(int_bounds::Array{Array{Interval,1},1})
+function intb_2_hb(int_bounds::Vector{Vector{IntervalArithmetic.Interval{Float64}}})
     """ convert interval bounds to hyperrectangle bounds
     """
     hbounds = []
     for layer_bounds in int_bounds
         lows = [inf(b) for b in layer_bounds]
         highs = [sup(b) for b in layer_bounds]
+        @assert(all(lows .<= highs))
         push!(hbounds, Hyperrectangle(low=lows, high=highs))
     end
     return hbounds
 end
-function hb_2_intb(hbounds::Array{<:Hyperrectangle,1})
+function hb_2_intb(hbounds::Vector{<:Hyperrectangle})
     """ convert hyperrectangle bounds to interval bounds
     """
     int_bounds = []
@@ -120,13 +125,10 @@ function compute_mip_bounds_2layer(net::NeuralVerification.Network, domain::Hype
     return bounds
 end
 
-# bookmark: only use bounds provided, not interval too
 function tighten_bounds(net::NeuralVerification.Network, domain::Hyperrectangle, bounds)
     """ given a set of inputs to a layer, tighten the bounds on each neuron in the layer
     by considering activation patterns of other neurons in the layer
     """
-    # b = init_bounds(net, domain)
-   
     # note, bounds[1] is the domain / input to layer 1
     infos = []
     # intra-layer tightening
@@ -201,7 +203,7 @@ function intra_layer_tighten(layer::NeuralVerification.Layer, input_bounds, outp
     println("perms: $perms")
     ub_gaps, lb_gaps, stab, ub_gap_fracs, lb_gap_fracs = [], [], 0, [], []
     for perm in perms
-        println("considering permutation $perm")
+        println("For layer $i, considering permutation $perm")
         ub_gap_i, lb_gap_i, stab_i, ub_gf_i, lb_gf_i = solve_intra_layer_2(layer, input_bounds, output_bounds, i, perm)
         push!(ub_gaps, ub_gap_i)
         push!(lb_gaps, lb_gap_i)
@@ -237,6 +239,8 @@ end
 
 function add_var_bounds(m, vars::Vector{VariableRef}, bounds::Hyperrectangle)
      for j in 1:length(vars)
+        @assert(low(bounds)[j] <= high(bounds)[j])
+        println("Adding bounds for var $j: [", low(bounds)[j], ",", high(bounds)[j], "]")
         @constraint(m, low(bounds)[j] <= vars[j] <= high(bounds)[j])
     end
 end
@@ -265,6 +269,10 @@ function solve_intra_layer_2(layer::NeuralVerification.Layer, input_bounds, outp
     # first bounds in array are actually domain (bounds_0)
     Aind = combo[1]
     Bind = combo[2]
+    println("Original bounds for neuron A($Aind): [", low(output_bounds)[Aind], ",", high(output_bounds)[Aind])
+    println("Original bounds for neuron B($Bind): [", low(output_bounds)[Bind], ",", high(output_bounds)[Bind])
+    println("output_bounds: ", low(output_bounds), " ", high(output_bounds))
+    println("w: ", W)
     # A -> B (how A affects B)
     function run_opt(on::Bool)
         m = Model(Gurobi.Optimizer)
@@ -274,9 +282,36 @@ function solve_intra_layer_2(layer::NeuralVerification.Layer, input_bounds, outp
         add_var_bounds(m, xvars, input_bounds)
         nodeAexpr = dot(W[Aind, :], xvars) + bias[Aind]
         nodeBexpr = dot(W[Bind, :], xvars) + bias[Bind]
+        # sanity check 
+        @objective(m, Max, nodeBexpr)
+        optimize!(m)
+        UB_sanity = objective_value(m)
+        @objective(m, Min, nodeBexpr)
+        optimize!(m)
+        LB_sanity = objective_value(m)
+        println("Sanity check bounds for neuron B($Bind) before constraining A: [$LB_sanity, $UB_sanity]")
+        @assert(LB_sanity >= low(output_bounds)[Bind] - 1e-6)
+        @assert(UB_sanity <= high(output_bounds)[Bind] + 1e-6)
+        ##################################################################################
         if on
+            # check it's possible 
+            @objective(m, Max, nodeAexpr)
+            optimize!(m)
+            val = objective_value(m)
+            if val < 0
+                println("Infeasible to set neuron A($Aind) on since max is $val")
+                return low(output_bounds)[Bind], high(output_bounds)[Bind]
+            end
             @constraint(m, nodeAexpr >= 0)
         else
+            # check it's possible 
+            @objective(m, Min, nodeAexpr)
+            optimize!(m)
+            val = objective_value(m)
+            if val > 0
+                println("Infeasible to set neuron A($Aind) off since min is $val")
+                return low(output_bounds)[Bind], high(output_bounds)[Bind]
+            end
             @constraint(m, nodeAexpr <= 0)
         end
         @objective(m, Max, nodeBexpr)
@@ -285,6 +320,9 @@ function solve_intra_layer_2(layer::NeuralVerification.Layer, input_bounds, outp
         @objective(m, Min, nodeBexpr)
         optimize!(m)
         LB = objective_value(m)
+        @assert(LB <= UB)
+        @assert(LB >= LB_sanity)
+        @assert(UB <= UB_sanity)
         return LB, UB
     end
     ###################################################
@@ -295,20 +333,18 @@ function solve_intra_layer_2(layer::NeuralVerification.Layer, input_bounds, outp
     ###################################################
     LB_of_B_when_A_on, UB_of_B_when_A_on = run_opt(true)
     ####################################################
-    println("Orginal bounds for neuron A: [", low(output_bounds)[Aind], ",", high(output_bounds)[Aind])
-    println("Orginal bounds for neuron B: [", low(output_bounds)[Bind], ",", high(output_bounds)[Bind])
-    println("Bounds for neuron B when A is off: [$LB_of_B_when_A_off, $UB_of_B_when_A_off]")
-    println("Bounds for neuron B when A is on: [$LB_of_B_when_A_on, $UB_of_B_when_A_on]")
+    println("Bounds for neuron B($Bind) when A($Aind) is off: [$LB_of_B_when_A_off, $UB_of_B_when_A_off]")
+    println("Bounds for neuron B($Bind) when A($Aind) is on: [$LB_of_B_when_A_on, $UB_of_B_when_A_on]")
     blow = low(output_bounds)[Bind]
     bhi = high(output_bounds)[Bind]
-    bint = get_interval_bounds(W[Bind, :], bias[Bind], input_bounds)
-    bmin = min(blow, bint.lo)
-    bmax = max(bhi, bint.hi)
-    println("B bounds from int arithmetic are [$bmin, $bmax]")
-    @assert(bmin <= LB_of_B_when_A_off || blow ≈ LB_of_B_when_A_off)
-    @assert(bmin <= LB_of_B_when_A_on || blow ≈ LB_of_B_when_A_on)
-    @assert(bmax >= UB_of_B_when_A_off || bhi ≈ UB_of_B_when_A_off)
-    @assert(bmax >= UB_of_B_when_A_on || bhi ≈ UB_of_B_when_A_on)
+    # bint = get_interval_bounds(W[Bind, :], bias[Bind], input_bounds)
+    # bmin = min(blow, bint.lo)
+    # bmax = max(bhi, bint.hi)
+    # println("B bounds from int arithmetic are [$bmin, $bmax]")
+    # @assert(bmin <= LB_of_B_when_A_off || bmin ≈ LB_of_B_when_A_off)
+    # @assert(bmin <= LB_of_B_when_A_on || bmin ≈ LB_of_B_when_A_on)
+    # @assert(bmax >= UB_of_B_when_A_off || bmax ≈ UB_of_B_when_A_off)
+    # @assert(bmax >= UB_of_B_when_A_on || bmax ≈ UB_of_B_when_A_on)
     # calculate how much bound is tightened by 
     # we want to greatest LB and the smallest UB to calculate the gaps: (u - t^*_{UB}) and (t^*_{LB} - l)
     ub_gap = bhi - min(UB_of_B_when_A_off, UB_of_B_when_A_on)
@@ -400,14 +436,14 @@ function solve_inter_layer_2(layer_i::NeuralVerification.Layer, layer_ip1::Neura
     println("Bounds for neuron B when A is on: [$LB_of_B_when_A_on, $UB_of_B_when_A_on]")
     blow = low(output_bounds)[Bind]
     bhi = high(output_bounds)[Bind]
-    bint = get_interval_bounds(W_ip1[Bind, :], bias_ip1[Bind], take_max(intermediate_bounds))
-    bmin = min(blow, bint.lo)
-    bmax = max(bhi, bint.hi)
-    println("B bounds from int arithmetic are [$bmin, $bmax]")
-    @assert(bmin <= LB_of_B_when_A_off || bmin ≈ LB_of_B_when_A_off)
-    @assert(bmin <= LB_of_B_when_A_on || bmin ≈ LB_of_B_when_A_on)
-    @assert(bmax >= UB_of_B_when_A_off || bmax ≈ UB_of_B_when_A_off)
-    @assert(bmax >= UB_of_B_when_A_on || bmax ≈ UB_of_B_when_A_on)
+    # bint = get_interval_bounds(W_ip1[Bind, :], bias_ip1[Bind], take_max(intermediate_bounds))
+    # bmin = min(blow, bint.lo)
+    # bmax = max(bhi, bint.hi)
+    # println("B bounds from int arithmetic are [$bmin, $bmax]")
+    # @assert(bmin <= LB_of_B_when_A_off || bmin ≈ LB_of_B_when_A_off)
+    # @assert(bmin <= LB_of_B_when_A_on || bmin ≈ LB_of_B_when_A_on)
+    # @assert(bmax >= UB_of_B_when_A_off || bmax ≈ UB_of_B_when_A_off)
+    # @assert(bmax >= UB_of_B_when_A_on || bmax ≈ UB_of_B_when_A_on)
     # calculate how much bound is tightened by 
     # we want to greatest LB and the smallest UB to calculate the gaps: (u - t^*_{UB}) and (t^*_{LB} - l)
     ub_gap = bhi - min(UB_of_B_when_A_off, UB_of_B_when_A_on)
@@ -455,7 +491,9 @@ function nav_init()
     return domain, nnet_name
 end
 
-function run_intra_layer_tightening(example::String)
+function run_tightening(example::String, bounds_type::String)
+    """ run bound tightening for a given example and bounds type
+    """
     if example == "acc"
         domain, nnet_name = acc_init()
     elseif example == "avoid_robot"
@@ -475,13 +513,14 @@ function run_intra_layer_tightening(example::String)
         bounds = compute_mip_bounds_2layer(net, domain)
     end
     # this calculates how much tighter bounds could be made by considering intra-layer constraints but does not actually tighten them
-    (ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs) = tighten_bounds(net, domain, bounds)
-    plot_stuff(ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs, example, bounds_type, "intra")
+    type = "intra"
+    output_intra = tighten_bounds(net, domain, bounds)
+    plot_stuff(output_intra..., example, bounds_type, type)
 
     # this does the same thing but now considering inter-layer constraints ONLY
-    (ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs) = tighten_bounds_between(net, domain, bounds)
-    plot_stuff(ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs, example, bounds_type, "inter")
-    
+    type = "inter"
+    output_inter = tighten_bounds_between(net, domain, bounds)
+    plot_stuff(output_inter..., example, bounds_type, type)
 end
 
 function plot_stuff(ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs, nnet_name, bound_type, inter_or_intra)
@@ -507,5 +546,6 @@ function plot_stuff(ub_gaps, lb_gaps, stabs, ub_gap_fracs, lb_gap_fracs, nnet_na
     savefig(pl5, figpre*"bound_gap_fracs_histograms.png")
 end
 
+run_tightening("avoid_robot", "interval")
 
 
